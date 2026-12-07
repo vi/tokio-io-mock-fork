@@ -143,7 +143,34 @@ enum Action {
     IgnoreWritten(usize),
     ReadEof(bool),
     StopChecking,
+    DebugMessage(String),
 }
+
+/// Where debug callback was triggered from
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum DebugMessageSource {
+    /// Debug callback was reached from AsyncRead branch
+    Read,
+    /// Debug callback was reached from AsyncWrite's write branch
+    Write,
+    /// Debug callback was reached from AsyncWrite's shutdown branch
+    Shutdown,
+    /// Debug callback was reached from a delay branch
+    Sleep,
+}
+
+/// Additinoal info in a debug callback
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct DebugMessageContext {
+    /// Number of bytes read from the mock object at the moment of the debug callback
+    pub read_bytes: u64,
+
+    /// Number of bytes written to the mock object at the moment of the debug callback
+    pub written_bytes: u64,
+
+    pub source: DebugMessageSource,
+}
+pub type DebugMessageCallback = Box<dyn FnMut(&str, DebugMessageContext) + Send + Sync>;
 
 struct Inner {
     actions: VecDeque<Action>,
@@ -158,6 +185,7 @@ struct Inner {
     shutdown_checking_enabled: bool,
     #[cfg(feature = "panicless-mode")]
     panicless_tx: Option<tokio::sync::oneshot::Sender<MockOutcome>>,
+    callback_for_debug_message: Option<DebugMessageCallback>,
 }
 
 impl Builder {
@@ -287,6 +315,15 @@ impl Builder {
         self
     }
 
+    /// Sequence a debug callback.
+    ///
+    /// If [`Mock::set_debug_callback`] is called, that callback would be called at that point
+    /// in the scenarios; otherwise the debug txt is silently ignored.
+    pub fn debug_message(&mut self, txt: String) -> &mut Self {
+        self.actions.push_back(Action::DebugMessage(txt));
+        self
+    }
+
     /// Sequence multiple operations using a special text scenario.
     ///
     /// Text scenario commands consist of a command character, subcommand
@@ -308,6 +345,7 @@ impl Builder {
     /// * `D` - sequence a write shutdown
     /// * `T` - sequence a sleep for a specified number of milliseconds
     /// * `N` - set name of this mock stream object
+    /// * 'C' - sequence a debug callback to log something when this point in the scenario is reached
     ///
     /// Most characters after `R` or `W` or `N` become content of the buffer.
     /// Exceptions: `|` character that marks end of command, leading (but not trailing) whitespace
@@ -330,6 +368,7 @@ impl Builder {
     /// * `Q` - quiet mode, quit checking, quash all assertions
     /// * `X` - eXit reading, eXtend writer span when reading is already finished. `E` is already busy for injected errors.
     /// * `D` - shutDown, `^D`` to send EOF in console
+    /// * `C` - Chat, Callback
     #[cfg(feature = "text-scenarios")]
     #[cfg_attr(docsrs_alt, doc(cfg(feature = "text-scenarios")))]
     pub fn text_scenario(&mut self, scenario: &str) -> Result<&mut Self, ParseError> {
@@ -523,6 +562,7 @@ impl Inner {
             shutdown_checking_enabled,
             #[cfg(feature = "panicless-mode")]
             panicless_tx: None,
+            callback_for_debug_message: None,
         };
 
         let handle = Handle { tx };
@@ -535,7 +575,7 @@ impl Inner {
     }
 
     fn read(&mut self, dst: &mut ReadBuf<'_>) -> io::Result<()> {
-        match self.action() {
+        match self.action(DebugMessageSource::Read) {
             Some(&mut Action::ReadZeroes(ref mut nbytes)) => {
                 let n = cmp::min(dst.remaining(), *nbytes);
                 let nfilled = dst.filled().len();
@@ -584,11 +624,11 @@ impl Inner {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
 
-        if let Some(&mut Action::Wait(..)) = self.action() {
+        if let Some(&mut Action::Wait(..)) = self.action(DebugMessageSource::Write) {
             return Err(io::ErrorKind::WouldBlock.into());
         }
 
-        if let Some(&mut Action::WriteError(ref mut err)) = self.action() {
+        if let Some(&mut Action::WriteError(ref mut err)) = self.action(DebugMessageSource::Write) {
             let err = err.take().expect("Should have been removed from actions.");
             let err = Arc::try_unwrap(err).expect("There are no other references.");
             return Err(err);
@@ -755,7 +795,7 @@ impl Inner {
             return Ok(());
         }
 
-        if let Some(&mut Action::Wait(..)) = self.action() {
+        if let Some(&mut Action::Wait(..)) = self.action(DebugMessageSource::Shutdown) {
             return Err(io::ErrorKind::WouldBlock.into());
         }
 
@@ -809,13 +849,13 @@ impl Inner {
     }
 
     fn remaining_wait(&mut self) -> Option<Duration> {
-        match self.action() {
+        match self.action(DebugMessageSource::Sleep) {
             Some(&mut Action::Wait(dur)) => Some(dur),
             _ => None,
         }
     }
 
-    fn action(&mut self) -> Option<&mut Action> {
+    fn action(&mut self, src: DebugMessageSource) -> Option<&mut Action> {
         loop {
             if self.actions.is_empty() {
                 return None;
@@ -878,7 +918,23 @@ impl Inner {
                 }
                 Action::StopChecking => {
                     self.checks_enabled = false;
-                    break;
+                    self.actions.pop_front();
+                    continue;
+                }
+
+                Action::DebugMessage(ref txt) => {
+                    if let Some(ref mut cb) = self.callback_for_debug_message {
+                        cb(
+                            txt,
+                            DebugMessageContext {
+                                read_bytes: self.read_bytes,
+                                written_bytes: self.written_bytes,
+                                source: src,
+                            },
+                        );
+                    }
+                    self.actions.pop_front();
+                    continue;
                 }
             }
 
@@ -893,7 +949,7 @@ impl Inner {
 
 impl Mock {
     fn maybe_wakeup_reader(&mut self) {
-        match self.inner.action() {
+        match self.inner.action(DebugMessageSource::Write) {
             Some(&mut Action::Read(_)) | Some(&mut Action::ReadError(_)) | None => {
                 if let Some(waker) = self.inner.read_wait.take() {
                     waker.wake();
@@ -901,6 +957,11 @@ impl Mock {
             }
             _ => {}
         }
+    }
+
+    /// Set callback that would be called when scenario reaches `debug_message` event or `C` command from a text scenario.
+    pub fn set_debug_callback(&mut self, cb: DebugMessageCallback) {
+        self.inner.callback_for_debug_message = Some(cb);
     }
 }
 
@@ -1019,7 +1080,7 @@ impl AsyncWrite for Mock {
                 }
                 Ok(0) => {
                     // TODO: Is this correct?
-                    if self.inner.action().is_some() {
+                    if self.inner.action(DebugMessageSource::Write).is_some() {
                         return Poll::Pending;
                     }
 

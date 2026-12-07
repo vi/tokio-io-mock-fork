@@ -43,6 +43,7 @@ pub(crate) fn parse_text_scenario(
         IgnoreWritten,
         SetName,
         WaitMilliseconds,
+        DebugMessage,
     }
 
     #[derive(Copy, Clone, Debug)]
@@ -113,6 +114,9 @@ pub(crate) fn parse_text_scenario(
                 BufferMode::WaitMilliseconds => {
                     actions.push(Action::Wait(Duration::from_millis(numbuf)));
                 }
+                BufferMode::DebugMessage => {
+                    actions.push(Action::DebugMessage(String::from_utf8_lossy(&buf[..]).to_string()));
+                }
             }
             buf.clear();
             #[allow(unused_assignments)]
@@ -176,6 +180,10 @@ pub(crate) fn parse_text_scenario(
             (WaitingForCommandCharacter, b'i' | b'I') => {
                 bufmode = BufferMode::IgnoreWritten;
                 state = NumberFirst;
+            }
+            (WaitingForCommandCharacter, b'c' | b'C') => {
+                bufmode = BufferMode::DebugMessage;
+                state = JustAfterCommandCharacter;
             }
             (JustAfterCommandCharacter | Content, b'|') => {
                 commit_buffer!();
@@ -332,6 +340,7 @@ fn summarize_actions<'a>(actions: impl IntoIterator<Item = &'a Action>) -> Strin
             Action::IgnoreWritten(n) => s.push_str(&format!("I{}", n)),
             Action::ReadEof(_) => s.push_str("X"),
             Action::StopChecking => s.push_str("Q"),
+            Action::DebugMessage(_txt) => s.push_str("C"),
         }
     }
     s
@@ -374,4 +383,14 @@ fn text_scenaio_4() {
 fn text_scenaio_5() {
     let ret = parse_text_scenario("X|Q|I55|D").unwrap();
     assert_eq!(summarize_actions(&ret.0), "XQI55D");
+}
+
+
+
+#[test]
+fn text_scenaio_6() {
+    use std::assert_matches;
+    let ret = parse_text_scenario("X|C 334|X").unwrap();
+    assert_matches!(ret.0[1], Action::DebugMessage(ref x) if x == "334");
+    assert_eq!(summarize_actions(&ret.0), "XCX");
 }

@@ -732,3 +732,58 @@ async fn write_shutdown_read() {
     let n = mock.read(&mut buf).await.expect("read 1");
     assert_eq!(&buf[..n], b"qwe");
 }
+
+#[tokio::test]
+async fn stop_checking_sandwiched_between_reads() {
+    let mut mock = Builder::new()
+        .read(b"hello ")
+        .stop_checking()
+        .read(b"world!")
+        .build();
+
+    let mut buf = [0; 256];
+
+    let n = mock.read(&mut buf).await.expect("read 1");
+    assert_eq!(&buf[..n], b"hello ");
+
+    let n = mock.read(&mut buf).await.expect("read 2");
+    assert_eq!(&buf[..n], b"world!");
+}
+
+#[tokio::test]
+async fn debug_message_callback() {
+    use std::sync::{Arc, Mutex};
+    let mut mock = Builder::new()
+        .read(b"hello ")
+        .debug_message("QQQ".to_owned())
+        .read(b"world!")
+        .debug_message("WWW".to_owned())
+        .write(b".")
+        .build();
+
+    let dbgmsg = Arc::new(Mutex::new("".to_owned()));
+    let dbgmsg_ = dbgmsg.clone();
+
+    mock.set_debug_callback(Box::new(move |msg, _ctx| {
+        *dbgmsg_.lock().unwrap() = msg.to_owned();
+    }));
+
+    let mut buf = [0; 256];
+
+    assert_eq!(&*dbgmsg.lock().unwrap(), "");
+
+    let n = mock.read(&mut buf).await.expect("read 1");
+    assert_eq!(&buf[..n], b"hello ");
+
+    assert_eq!(&*dbgmsg.lock().unwrap(), "");
+
+    let n = mock.read(&mut buf).await.expect("read 2");
+    assert_eq!(&buf[..n], b"world!");
+
+    assert_eq!(&*dbgmsg.lock().unwrap(), "QQQ");
+
+    let _ = mock.write(b".").await.expect("write 3");
+
+    assert_eq!(&*dbgmsg.lock().unwrap(), "WWW");
+    
+}
