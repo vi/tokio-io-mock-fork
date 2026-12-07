@@ -1,6 +1,6 @@
 [package]
 name = "tokio-io-mock-fork"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 repository = "https://github.com/vi/tokio-io-mock-fork"
 license = "MIT"
